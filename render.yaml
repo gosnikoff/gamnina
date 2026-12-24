@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: minus34-multiplayer
+    runtime: node
+    rootDir: multiplayer
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    plan: free
+    envVars:
+      - key: NODE_VERSION
+        value: 22.16.0
