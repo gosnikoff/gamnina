@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: minus34-multiplayer
+    runtime: node
+    rootDir: multiplayer
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    plan: free

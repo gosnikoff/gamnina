@@ -1,0 +1,13 @@
+{
+  "name": "minus34-multiplayer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "embed": "node embed-client.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
