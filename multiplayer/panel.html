@@ -1,0 +1,54 @@
+<div id="minus34-multiplayer-root">
+  <style>
+    #minus34-multiplayer-root{display:contents}
+    #mpToggle{position:fixed;z-index:21;left:18px;top:max(18px,env(safe-area-inset-top));background:#101317ed;color:#fff;border:1px solid #ffffff38;border-radius:5px;padding:8px 10px;font:13px system-ui}
+    #mpPanel{position:fixed;z-index:20;left:18px;top:max(58px,calc(env(safe-area-inset-top) + 42px));width:min(360px,calc(100vw - 36px));max-height:calc(100dvh - max(58px,calc(env(safe-area-inset-top) + 42px)) - 12px);box-sizing:border-box;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;padding:12px;background:#101317ed;color:#f4f6f8;border:1px solid #ffffff38;border-radius:8px;font:13px/1.4 system-ui;backdrop-filter:blur(10px)}
+    #mpPanel[hidden],#mpSnow[hidden]{display:none}
+    #mpPanel header,#mpPanel .mpRow{display:flex;align-items:center;gap:6px;margin:7px 0}
+    #mpPanel header{justify-content:space-between;margin-top:0}
+    #mpPanel button,#mpPanel input{font:inherit;color:inherit;background:#ffffff12;border:1px solid #ffffff2b;border-radius:5px;padding:7px;touch-action:pan-y}
+    #mpPanel button{white-space:normal;overflow-wrap:anywhere}
+    #mpPanel button:disabled{opacity:.5;cursor:default}
+    #mpPanel input{min-width:0;width:100%;box-sizing:border-box;user-select:text;-webkit-user-select:text}
+    #mpPanel button:focus-visible,#mpPanel input:focus-visible,#mpToggle:focus-visible{outline:2px solid #ffb574;outline-offset:1px}
+    #mpStatus,#mpCourse,#mpEvent,#mpMusicStatus{margin:5px 0;color:#c3ccd3}
+    #mpPlayers{margin:5px 0;overflow-wrap:anywhere}
+    #mpSnow{position:fixed;z-index:6;inset:0;pointer-events:none}
+    #mpSnow canvas{width:100%;height:100%}
+  </style>
+  <button id="mpToggle" type="button" aria-expanded="false" aria-controls="mpPanel">Мультиплеер</button>
+  <section id="mpPanel" aria-labelledby="mpHeading" hidden>
+    <header><b id="mpHeading">Мультиплеер</b><button id="mpClose" type="button" aria-label="Закрыть панель">×</button></header>
+    <input id="mpEndpoint" type="text" inputmode="url" placeholder="wss://имя-сервиса.onrender.com" aria-label="Адрес сервера" spellcheck="false" autocapitalize="off">
+    <div class="mpRow">
+      <input id="mpRoom" maxlength="16" placeholder="Код комнаты" aria-label="Код комнаты" spellcheck="false" autocapitalize="characters">
+      <button id="mpJoin" type="button">Войти</button>
+      <button id="mpLeave" type="button" hidden>Выйти</button>
+    </div>
+    <input id="mpName" maxlength="20" placeholder="Ваше имя" aria-label="Имя игрока">
+    <div id="mpStatus" role="status">Не подключено</div>
+    <div id="mpRole"></div>
+    <div id="mpPlayers"></div>
+    <button id="mpInvite" type="button" hidden>Копировать приглашение</button>
+    <input id="mpInviteLink" type="url" aria-label="Ссылка приглашения" readonly hidden>
+    <div id="mpCourse"></div>
+    <button id="mpFollow" type="button" hidden>Перейти на трассу ведущего</button>
+    <div class="mpRow">
+      <button id="mpLeft" type="button" aria-pressed="false">Левое окно: закрыто</button>
+      <button id="mpRight" type="button" aria-pressed="false">Правое окно: закрыто</button>
+    </div>
+    <div id="mpEvent"></div>
+    <input id="mpTrack" type="text" inputmode="url" placeholder="Ссылка на публичный трек SoundCloud" aria-label="Ссылка на трек SoundCloud" spellcheck="false" autocapitalize="off" disabled>
+    <div class="mpRow">
+      <button id="mpLoad" type="button" disabled>Выбрать трек</button>
+      <button id="mpPlay" type="button" disabled>Играть</button>
+    </div>
+    <label for="mpAudioFile">Ваш файл для выбранного трека</label>
+    <input id="mpAudioFile" type="file" accept="audio/*,.flac,.m4a,.wav,.ogg,.mp3" disabled>
+    <div class="mpRow">
+      <button id="mpEnableAudio" type="button" disabled>Включить звук</button>
+    </div>
+    <div id="mpMusicStatus" role="status"></div>
+  </section>
+  <div id="mpSnow" aria-hidden="true" hidden><canvas></canvas></div>
+</div>

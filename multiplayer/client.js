@@ -1,314 +1,514 @@
 (() => {
-  const query = (selector) => document.querySelector(selector);
-  const panel = query("#mpPanel");
-  const snow = query("#mpSnow");
-  const snowCanvas = snow.querySelector("canvas");
-  const snowContext = snowCanvas.getContext("2d");
-  const status = query("#mpStatus");
-  const players = new Map();
-  const windows = { left: false, right: false };
-  let socket = null;
-  let selfId = "";
-  let leaderId = "";
-  let localState = null;
-  let lastStateSent = 0;
-  let snowPower = 0;
-  let animationPhase = 0;
-  let trackUrl = "";
-  let desiredMusic = null;
-  let musicWidget = null;
-  let loadingTrackUrl = "";
-  let soundCloudApi = null;
-  let soundUnlocked = false;
-  let particles = [];
+  const root = document.getElementById("minus34-multiplayer-root");
+  const byId = (id) => root.querySelector(`#${id}`);
+  const toggle = byId("mpToggle"), panel = byId("mpPanel"), close = byId("mpClose");
+  const endpoint = byId("mpEndpoint"), room = byId("mpRoom"), name = byId("mpName");
+  const join = byId("mpJoin"), leave = byId("mpLeave"), invite = byId("mpInvite");
+  const status = byId("mpStatus"), role = byId("mpRole"), list = byId("mpPlayers");
+  const course = byId("mpCourse"), follow = byId("mpFollow"), activity = byId("mpEvent");
+  const inviteLink = byId("mpInviteLink");
+  const track = byId("mpTrack"), load = byId("mpLoad"), play = byId("mpPlay"), enable = byId("mpEnableAudio");
+  const musicStatus = byId("mpMusicStatus"), audioFile = byId("mpAudioFile");
+  const snow = byId("mpSnow"), canvas = snow.querySelector("canvas"), context = canvas.getContext("2d");
+  const players = new Map(), windows = { left: false, right: false };
+  const freshness = 2_500;
+  const roomPattern = /^[A-Z0-9-]{3,16}$/;
+  const routePattern = /^#(?:sprint|rally=[a-f0-9]{8})$/i;
+  const trackPattern = /^https?:\/\/(?:www\.)?soundcloud\.com\/[\w-]+\/[\w-]+\/?(?:\?[^\s#]*)?$/i;
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  const numberOrZero = (value) => Number.isFinite(value) ? value : 0;
+  const courseName = (route) => route === "#sprint" ? "спринт" : `ралли ${route.slice(7).toUpperCase()}`;
+  const normalizeRoute = (route) => typeof route === "string" && routePattern.test(route) ? route.toLowerCase() : "";
+  const validTrack = (url) => typeof url === "string" && url.length <= 1_024 && trackPattern.test(url);
+  const setText = (element, text) => { if (element.textContent !== text) element.textContent = text; };
 
-  query("#mpToggle").addEventListener("click", () => { panel.hidden = !panel.hidden; });
-  query("#mpClose").addEventListener("click", () => { panel.hidden = true; });
+  let connection = null, selfId = "", leaderId = "", localState = null, localAt = -Infinity;
+  let route = normalizeRoute(document.documentElement.dataset.minus34Route) || normalizeRoute(location.hash);
+  let maintenance = null, nextMusicSync = 0;
+  let desiredMusic = null, media = null;
+  let musicPending = null, snowFrame = null, particles = [], lastSnowFrame = 0;
 
-  function setStatus(text) {
-    status.textContent = text;
+  function setPanel(open) {
+    panel.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+    (open ? close : toggle).focus({ preventScroll: true });
   }
 
-  function send(message) {
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  toggle.addEventListener("click", () => setPanel(panel.hidden));
+  close.addEventListener("click", () => setPanel(false));
+  panel.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setPanel(false);
+    } else if (event.key === "Enter" && [endpoint, room, name].includes(event.target)) {
+      event.preventDefault();
+      connect();
+    }
+  });
+
+  function isLeader() { return !!selfId && selfId === leaderId; }
+
+  function send(message, active = connection) {
+    if (!active || active !== connection || active.socket.readyState !== WebSocket.OPEN) return false;
+    if (active.socket.bufferedAmount > 65_536) return false;
+    try { active.socket.send(JSON.stringify(message)); return true; } catch { return false; }
   }
 
-  function renderPlayers() {
+  function renderControls() {
+    const leading = isLeader();
+    leave.hidden = !connection;
+    setText(join, selfId ? "Подключиться" : "Войти");
+    invite.hidden = !selfId || !/^https?:$/.test(location.protocol);
+    setText(role, selfId ? (leading ? "Вы — ведущий" : "Вы — участник") : "");
+    track.disabled = !leading;
+    load.disabled = !leading || musicPending !== null;
+    play.disabled = !leading || !desiredMusic || musicPending !== null;
+    audioFile.disabled = !selfId || !desiredMusic;
+    enable.disabled = audioFile.disabled || !audioFile.files?.length;
+    setText(enable, media?.needsGesture ? "Запустить звук" : media ? "Выключить звук" : "Включить звук");
+    setText(play, desiredMusic?.playing ? "Пауза" : "Играть");
+  }
+
+  function renderPlayers(now = performance.now()) {
     const labels = [];
-    for (const [id, player] of players) {
-      const role = id === leaderId ? " ★" : "";
-      const speed = player.state ? ` · ${Math.round(player.state.speed * 3.6)} км/ч` : "";
-      labels.push(`${player.name}${role}${speed}`);
+    for (const [id, driver] of players) {
+      const current = id === selfId ? (now - localAt < freshness ? localState : null) : (now - driver.receivedAt < freshness ? driver.state : null);
+      const label = id === selfId ? `${driver.name} (вы)` : driver.name;
+      labels.push(`${label}${id === leaderId ? " ★" : ""}${current ? ` · ${Math.round(current.speed * 3.6)} км/ч` : ""}`);
     }
-    query("#mpPlayers").textContent = labels.join(" | ") || "Ожидание игроков";
-    query("#mpRole").textContent = selfId && selfId === leaderId ? "Вы — ведущий" : "Вы — участник";
-    query("#mpLoad").disabled = !selfId || selfId !== leaderId;
-    query("#mpPlay").disabled = !selfId || selfId !== leaderId || !trackUrl;
+    setText(list, labels.join(" | "));
+    const remoteRoute = leaderRoute();
+    const hint = route && remoteRoute && remoteRoute !== route ? ` · у ведущего ${courseName(remoteRoute)}` : "";
+    setText(course, selfId && route ? `Ваша трасса: ${courseName(route)}${hint}` : "");
+    follow.hidden = !hint;
   }
 
-  function updateSnow() {
-    const leader = leaderId === selfId ? { state: localState } : players.get(leaderId);
-    const leadState = leader?.state;
-    snowPower = 0;
-    if (leadState && localState && leaderId !== selfId) {
-      const gap = leadState.distance - localState.distance;
-      if (gap > 0.7 && gap < 70) snowPower = Math.max(0, Math.min(1, leadState.spray)) * Math.min(1, 0.35 + gap / 45);
+  function leaderRoute() { return selfId && !isLeader() ? players.get(leaderId)?.route || "" : ""; }
+
+  follow.addEventListener("click", () => {
+    const target = leaderRoute();
+    if (!target || target === route) return;
+    const changed = window.dispatchEvent(new CustomEvent("minus34-select-route", { detail: target, cancelable: true }));
+    if (!changed) setText(activity, "Вернитесь на главный экран, чтобы сменить трассу");
+    else if (route === target) setText(activity, "Трасса ведущего выбрана");
+  });
+
+  invite.addEventListener("click", async () => {
+    const active = connection;
+    if (!selfId || !active) return;
+    const url = new URL(location.href);
+    url.searchParams.set("mp", active.endpoint);
+    url.searchParams.set("room", active.room);
+    url.hash = route || url.hash;
+    inviteLink.hidden = true;
+    try {
+      await navigator.clipboard.writeText(url.href);
+      if (connection === active) setText(activity, "Приглашение скопировано");
+    } catch {
+      if (connection !== active) return;
+      inviteLink.value = url.href;
+      inviteLink.hidden = false;
+      inviteLink.focus();
+      inviteLink.select();
+      setText(activity, "Скопируйте ссылку из выделенного поля");
     }
-    snow.classList.toggle("on", snowPower > 0.06);
+  });
+
+  function stopSnow() {
+    if (snowFrame !== null) cancelAnimationFrame(snowFrame);
+    snowFrame = null;
+    lastSnowFrame = 0;
+    snow.hidden = true;
+    particles = [];
   }
 
-  function renderSnow() {
-    requestAnimationFrame(renderSnow);
-    const width = window.innerWidth;
-    const height = window.innerHeight;
-    if (!snowPower) {
-      snowContext.clearRect(0, 0, width, height);
-      return;
+  function plumePower(now) {
+    const leader = players.get(leaderId);
+    const lead = leader?.state;
+    if (!selfId || selfId === leaderId || !lead || !localState || !route || lead.route !== route || localState.route !== route) return 0;
+    if (now - leader.receivedAt >= freshness || now - localAt >= freshness || document.hidden) return 0;
+    const gap = lead.distance - localState.distance;
+    return gap > 0.7 && gap < 70 ? lead.spray * Math.min(1, 0.35 + gap / 45) : 0;
+  }
+
+  function wakeSnow(now = performance.now()) {
+    if (context && snowFrame === null && plumePower(now) > 0.06) snowFrame = requestAnimationFrame(drawSnow);
+  }
+
+  function drawSnow(now) {
+    snowFrame = null;
+    const power = plumePower(now);
+    if (power <= 0.06) { stopSnow(); return; }
+    const width = window.innerWidth, height = window.innerHeight, scale = Math.min(2, window.devicePixelRatio || 1);
+    const pixelsWide = Math.round(width * scale), pixelsHigh = Math.round(height * scale);
+    if (canvas.width !== pixelsWide || canvas.height !== pixelsHigh) {
+      canvas.width = pixelsWide;
+      canvas.height = pixelsHigh;
+      context.setTransform(scale, 0, 0, scale, 0, 0);
     }
-    const gameCanvas = document.querySelector("canvas:not(#mpSnow canvas)");
-    const rect = gameCanvas?.getBoundingClientRect();
-    const view = rect && rect.width > 0 && rect.height > 0
-      ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-      : { left: 0, top: 0, width, height };
-    const x = view.left + view.width * 0.1;
-    const y = view.top + view.height * 0.025;
-    const w = view.width * 0.8;
-    const h = view.height * 0.7;
-    const count = Math.floor(8 + snowPower * 105);
-    snowContext.clearRect(0, 0, width, height);
-    snowContext.save();
-    snowContext.beginPath();
-    snowContext.roundRect(x, y, w, h, Math.min(w, h) * 0.06);
-    snowContext.clip();
-    while (particles.length < count) {
-      particles.push({ u: Math.random(), v: Math.random(), size: 0.7 + Math.random() * 2, drift: (Math.random() - 0.5) * 0.0018 });
-    }
-    if (particles.length > count) particles.length = count;
+    const gameView = document.querySelector("#stage canvas")?.getBoundingClientRect();
+    const view = gameView?.width && gameView.height ? gameView : { left: 0, top: 0, width, height };
+    const x = view.left + view.width * 0.1, y = view.top + view.height * 0.025;
+    const w = view.width * 0.8, h = view.height * 0.7;
+    const dt = lastSnowFrame ? clamp((now - lastSnowFrame) / 16.67, 0, 3) : 1;
+    lastSnowFrame = now;
+    const count = Math.floor(8 + power * 105);
+    while (particles.length < count) particles.push({ u: Math.random(), v: Math.random(), size: 0.7 + Math.random() * 2, drift: (Math.random() - 0.5) * 0.0018 });
+    particles.length = count;
+    snow.hidden = false;
+    context.clearRect(0, 0, width, height);
+    context.save();
+    context.beginPath();
+    if (typeof context.roundRect === "function") context.roundRect(x, y, w, h, Math.min(w, h) * 0.06);
+    else context.rect(x, y, w, h);
+    context.clip();
+    context.fillStyle = `rgba(239,248,255,${0.22 + power * 0.58})`;
     for (const flake of particles) {
-      flake.u += flake.drift;
-      flake.v += 0.003 + snowPower * 0.008;
+      flake.u = (flake.u + flake.drift * dt + 1) % 1;
+      flake.v += (0.003 + power * 0.008) * dt;
       if (flake.v > 1) { flake.v = 0; flake.u = Math.random(); }
-      if (flake.u < 0) flake.u = 1;
-      if (flake.u > 1) flake.u = 0;
-      const px = x + flake.u * w;
-      const py = y + flake.v * h;
-      snowContext.fillStyle = `rgba(239,248,255,${0.22 + snowPower * 0.58})`;
-      snowContext.beginPath();
-      snowContext.ellipse(px, py, flake.size, flake.size * 1.7, 0, 0, Math.PI * 2);
-      snowContext.fill();
+      context.beginPath();
+      context.ellipse(x + flake.u * w, y + flake.v * h, flake.size, flake.size * 1.7, 0, 0, Math.PI * 2);
+      context.fill();
     }
-    snowContext.restore();
-    animationPhase += 0.015;
+    context.restore();
+    snowFrame = requestAnimationFrame(drawSnow);
   }
 
-  function resizeSnow() {
-    const scale = window.devicePixelRatio || 1;
-    snowCanvas.width = Math.round(window.innerWidth * scale);
-    snowCanvas.height = Math.round(window.innerHeight * scale);
-    snowContext.setTransform(scale, 0, 0, scale, 0, 0);
-  }
-
-  window.addEventListener("resize", resizeSnow);
-  resizeSnow();
-  renderSnow();
-
-  function updateLocalWindow(side, open) {
-    windows[side] = open;
-    const button = query(side === "left" ? "#mpLeft" : "#mpRight");
-    button.dataset.open = open ? "1" : "0";
-    button.textContent = `${side === "left" ? "Левое" : "Правое"} окно: ${open ? "открыто" : "закрыто"}`;
+  function setWindow(side) {
+    const open = windows[side] = !windows[side];
+    const button = byId(side === "left" ? "mpLeft" : "mpRight");
+    button.setAttribute("aria-pressed", String(open));
+    setText(button, `${side === "left" ? "Левое" : "Правое"} окно: ${open ? "открыто" : "закрыто"}`);
     window.dispatchEvent(new CustomEvent("minus34-window", { detail: { side, open } }));
-    send({ type: "window", side, open });
+    if (selfId) send({ type: "window", side, open });
   }
 
-  query("#mpLeft").addEventListener("click", () => updateLocalWindow("left", !windows.left));
-  query("#mpRight").addEventListener("click", () => updateLocalWindow("right", !windows.right));
+  byId("mpLeft").addEventListener("click", () => setWindow("left"));
+  byId("mpRight").addEventListener("click", () => setWindow("right"));
 
-  function getSoundCloudApi() {
-    if (soundCloudApi) return soundCloudApi;
-    soundCloudApi = new Promise((resolve, reject) => {
-      if (window.SC?.Widget) { resolve(window.SC); return; }
-      const script = document.createElement("script");
-      script.src = "https://w.soundcloud.com/player/api.js";
-      script.async = true;
-      script.onload = () => resolve(window.SC);
-      script.onerror = () => reject(new Error("SoundCloud Widget API не загрузился"));
-      document.head.appendChild(script);
-    });
-    return soundCloudApi;
+  function clearPendingMusic() {
+    clearTimeout(musicPending);
+    musicPending = null;
   }
 
-  function applyMusic(message) {
-    if (!musicWidget || !message) return;
-    desiredMusic = message;
-    if (message.playing && !soundUnlocked) {
-      setStatus("Трек синхронизирован — нажмите «Включить звук»");
+  function releaseAudio() {
+    const current = media;
+    media = null;
+    if (!current) return;
+    current.audio.pause();
+    current.audio.removeAttribute("src");
+    current.audio.load();
+    URL.revokeObjectURL(current.objectUrl);
+  }
+
+  function resetMusic() {
+    clearPendingMusic();
+    releaseAudio();
+    desiredMusic = null;
+    audioFile.value = "";
+    track.value = "";
+    setText(musicStatus, "");
+  }
+
+  function positionAt(music, now = performance.now()) {
+    if (!music) return 0;
+    const elapsed = music.playing ? (music.elapsed + Math.max(0, now - music.receivedAt)) / 1_000 : 0;
+    return clamp(music.position + elapsed, 0, 86_400);
+  }
+
+  function applyMusic(userGesture = false) {
+    const current = media, music = desiredMusic;
+    if (!current || !music) return;
+    const { audio } = current;
+    const expected = positionAt(music);
+    if (audio.readyState >= 1 && Number.isFinite(audio.duration)) {
+      const target = Math.min(expected, audio.duration);
+      if (Math.abs(audio.currentTime - target) > (music.playing && !userGesture ? 1.2 : 0.05)) audio.currentTime = target;
+    }
+    if (!music.playing) {
+      audio.pause();
+      current.needsGesture = false;
+      setText(musicStatus, "Трек на паузе");
+      renderControls();
+    } else if (audio.paused && !audio.ended && (userGesture || !current.needsGesture)) {
+      current.needsGesture = false;
+      renderControls();
+      audio.play().catch((error) => {
+        if (media !== current || !desiredMusic?.playing || error.name === "AbortError") return;
+        if (error.name !== "NotAllowedError") {
+          releaseAudio();
+          setText(musicStatus, "Не удалось воспроизвести этот файл");
+        } else {
+          current.needsGesture = true;
+          setText(musicStatus, "Нажмите «Запустить звук» для воспроизведения");
+        }
+        renderControls();
+      });
+    }
+  }
+
+  function updateMusic(message) {
+    if (!validTrack(message.url) || !Number.isFinite(message.position)) return;
+    clearPendingMusic();
+    const url = message.url.split("?", 1)[0].replace(/^http:/i, "https:");
+    if (url !== desiredMusic?.url) {
+      releaseAudio();
+      audioFile.value = "";
+      track.value = url;
+    }
+    desiredMusic = {
+      url, playing: message.playing === true, position: clamp(message.position, 0, 86_400), receivedAt: performance.now(),
+      elapsed: clamp(Number.isFinite(message.elapsedMs) ? message.elapsedMs : Number.isFinite(message.sentAt) ? Date.now() - message.sentAt : 0, 0, 86_400_000),
+    };
+    renderControls();
+    if (media) applyMusic();
+    else if (!audioFile.files?.length) setText(musicStatus, "Трек выбран. Чтобы слушать, укажите свой аудиофайл.");
+  }
+
+  function commandMusic(url, playing, position) {
+    if (!isLeader() || !send({ type: "music", url, playing, position })) {
+      setText(musicStatus, "Команда не отправлена: проверьте соединение");
       return;
     }
-    const delay = message.playing ? Math.max(0, Date.now() - message.sentAt) : 0;
-    musicWidget.seekTo(Math.max(0, (message.position * 1000) + delay));
-    if (message.playing) musicWidget.play();
-    else musicWidget.pause();
+    clearPendingMusic();
+    musicPending = setTimeout(() => {
+      musicPending = null;
+      renderControls();
+      setText(musicStatus, "Сервер не подтвердил команду");
+    }, 5_000);
+    renderControls();
   }
 
-  function loadMusic(message) {
-    if (!message?.url) return;
-    if (message.url === trackUrl && (musicWidget || loadingTrackUrl === message.url)) { desiredMusic = message; if (musicWidget) applyMusic(message); return; }
-    trackUrl = message.url;
-    loadingTrackUrl = message.url;
-    desiredMusic = message;
-    query("#mpTrack").value = trackUrl;
+  load.addEventListener("click", () => {
+    const url = track.value.trim();
+    if (!validTrack(url)) { setText(musicStatus, "Укажите публичную ссылку на трек SoundCloud"); return; }
+    commandMusic(url.split("?", 1)[0], false, 0);
+  });
+
+  play.addEventListener("click", () => {
+    if (!desiredMusic || !isLeader()) return;
+    commandMusic(desiredMusic.url, !desiredMusic.playing, positionAt(desiredMusic));
+  });
+
+  audioFile.addEventListener("change", () => {
+    releaseAudio();
+    setText(musicStatus, audioFile.files?.length ? "Файл выбран. Нажмите «Включить звук»." : "Укажите свой аудиофайл.");
+    renderControls();
+  });
+
+  enable.addEventListener("click", () => {
+    const file = audioFile.files?.[0];
+    if (!desiredMusic || !selfId || !file) return;
+    if (media && !media.needsGesture) {
+      releaseAudio();
+      setText(musicStatus, "Звук выключен у вас");
+    } else {
+      if (!media) {
+        const audio = new Audio();
+        const current = media = { audio, objectUrl: URL.createObjectURL(file), needsGesture: false };
+        audio.preload = "metadata";
+        audio.addEventListener("loadedmetadata", () => { if (media === current) applyMusic(); });
+        audio.addEventListener("playing", () => { if (media === current) setText(musicStatus, "Воспроизводится ваш файл"); });
+        audio.addEventListener("error", () => {
+          if (media !== current) return;
+          releaseAudio();
+          setText(musicStatus, "Не удалось открыть этот аудиофайл");
+          renderControls();
+        });
+        audio.addEventListener("ended", () => {
+          if (media !== current) return;
+          if (isLeader() && desiredMusic?.playing) send({ type: "music", url: desiredMusic.url, playing: false, position: 0 });
+          else setText(musicStatus, "Трек закончился");
+        });
+        audio.src = current.objectUrl;
+      }
+      applyMusic(true);
+    }
+    renderControls();
+  });
+
+  function maintain() {
+    const now = performance.now();
+    renderPlayers(now);
+    if (plumePower(now) <= 0.06) stopSnow();
+    const audio = media?.audio, music = desiredMusic;
+    if (now < nextMusicSync || musicPending !== null || !isLeader() || !music?.playing || !audio || audio.paused || audio.ended || audio.seeking || audio.readyState < 2) return;
+    nextMusicSync = now + 5_000;
+    send({ type: "music", url: music.url, playing: true, position: audio.currentTime });
+  }
+
+  function resetRoom() {
+    selfId = leaderId = "";
+    players.clear();
+    clearInterval(maintenance);
+    maintenance = null;
+    nextMusicSync = 0;
+    stopSnow();
+    resetMusic();
+    setText(activity, "");
+    inviteLink.value = "";
+    inviteLink.hidden = true;
     renderPlayers();
-    const playerFrame = query("#mpSoundCloud");
-    musicWidget = null;
-    playerFrame.src = `https://w.soundcloud.com/player/?url=${encodeURIComponent(trackUrl)}&auto_play=false&visual=false&show_artwork=true`;
-    getSoundCloudApi().then((soundCloud) => {
-      musicWidget = soundCloud.Widget(playerFrame);
-      musicWidget.bind(soundCloud.Widget.Events.READY, () => applyMusic(desiredMusic));
-    }).catch((error) => setStatus(error.message));
+    renderControls();
   }
 
-  function readPosition(callback) {
-    if (!musicWidget) { callback(0); return; }
-    musicWidget.getPosition((position) => callback(Math.max(0, position / 1000)));
+  function finish(active, text) {
+    if (!active || connection !== active) return;
+    connection = null;
+    clearTimeout(active.timeout);
+    if (active.socket.readyState < WebSocket.CLOSING) active.socket.close(1000);
+    resetRoom();
+    setText(status, text);
   }
 
-  query("#mpLoad").addEventListener("click", () => {
-    const url = query("#mpTrack").value.trim();
-    if (!/^https?:\/\/(?:www\.)?soundcloud\.com\/[\w-]+\/[\w-]+\/?(?:\?.*)?$/i.test(url)) {
-      setStatus("Укажите публичную ссылку на трек SoundCloud");
-      return;
-    }
-    loadMusic({ type: "music", url, playing: false, position: 0, sentAt: Date.now() });
-    send({ type: "music", url, playing: false, position: 0 });
-  });
+  function readDriverState(state) {
+    if (!state || ![state.distance, state.speed, state.spray].every(Number.isFinite)) return null;
+    return { ...state, route: normalizeRoute(state.route), spray: clamp(state.spray, 0, 1) };
+  }
 
-  query("#mpPlay").addEventListener("click", () => {
-    if (!trackUrl) return;
-    soundUnlocked = true;
-    const playing = !(desiredMusic?.playing ?? false);
-    readPosition((position) => send({ type: "music", url: trackUrl, playing, position }));
-  });
-
-  query("#mpEnableAudio").addEventListener("click", () => {
-    soundUnlocked = true;
-    if (musicWidget && desiredMusic?.playing) musicWidget.play();
-    setStatus(desiredMusic?.playing ? "Воспроизведение включено" : "Звук разрешён; ждём команду ведущего");
-  });
-
-  setInterval(() => {
-    if (selfId !== leaderId || !trackUrl || !desiredMusic?.playing) return;
-    readPosition((position) => send({ type: "music", url: trackUrl, playing: true, position }));
-  }, 5000);
-
-  function handleMessage(message) {
+  function handle(active, message) {
+    if (!message || typeof message !== "object") return;
     if (message.type === "joined") {
+      if (typeof message.id !== "string" || typeof message.leaderId !== "string" || message.room !== active.room || !Array.isArray(message.players)) return;
+      clearTimeout(active.timeout);
       selfId = message.id;
       leaderId = message.leaderId;
       players.clear();
-      for (const player of message.players || []) {
-        if (player.id !== selfId) players.set(player.id, player);
+      const now = performance.now();
+      for (const driver of message.players) {
+        if (driver && typeof driver.id === "string" && typeof driver.name === "string") {
+          const state = readDriverState(driver.state);
+          players.set(driver.id, {
+            name: driver.name, route: normalizeRoute(driver.route) || state?.route, state,
+            receivedAt: now - clamp(numberOrZero(driver.stateAgeMs), 0, freshness),
+          });
+        }
       }
-      setStatus(`Комната ${message.room}`);
-      renderPlayers();
-      updateSnow();
+      setText(status, `Комната ${active.room}`);
+      renderControls();
+      renderPlayers(now);
+      if (maintenance === null) maintenance = setInterval(maintain, 500);
+      if (route && route !== active.joinRoute) send({ type: "route", route });
+      if (localState && now - localAt < freshness) send({ type: "state", state: localState });
       return;
     }
-    if (message.type === "player") {
-      players.set(message.id, { name: message.name });
-      renderPlayers();
+    if (message.type === "error") {
+      const text = ({ "invalid-room": "Код комнаты: 3–16 латинских букв, цифр или дефисов", "room-full": "Комната заполнена", "leader-only": "Управлять треком может ведущий", "invalid-track": "Укажите публичную ссылку на трек SoundCloud" })[message.code] || String(message.message ?? "Ошибка сервера");
+      if (!selfId) finish(active, text);
+      else { clearPendingMusic(); renderControls(); setText(musicStatus, text); }
       return;
     }
-    if (message.type === "leave") {
+    if (!selfId) return;
+    if (message.type === "player" || message.type === "state" || message.type === "route") {
+      if (typeof message.id !== "string" || typeof message.name !== "string" || message.id === selfId) return;
+      const previous = players.get(message.id);
+      const state = message.type === "state" ? readDriverState(message.state) : previous?.state;
+      const route = normalizeRoute(message.route) || state?.route || previous?.route;
+      players.set(message.id, {
+        name: message.name, route, state: route === state?.route ? state : null,
+        receivedAt: message.type === "state" ? performance.now() : previous?.receivedAt,
+      });
+      renderPlayers();
+      wakeSnow();
+    } else if (message.type === "leave") {
       players.delete(message.id);
       renderPlayers();
-      updateSnow();
-      return;
-    }
-    if (message.type === "leader") {
+    } else if (message.type === "leader" && typeof message.id === "string") {
       leaderId = message.id;
+      renderControls();
       renderPlayers();
-      updateSnow();
-      return;
+      wakeSnow();
+    } else if (message.type === "music") {
+      updateMusic(message);
+    } else if (message.type === "window" && (message.side === "left" || message.side === "right")) {
+      const driver = players.get(message.id)?.name || message.name || "Игрок";
+      setText(activity, `${driver}: ${message.side === "left" ? "левое" : "правое"} окно ${message.open ? "открыто" : "закрыто"}`);
     }
-    if (message.type === "state") {
-      const player = players.get(message.id) || { name: message.name };
-      player.name = message.name;
-      player.state = message.state;
-      players.set(message.id, player);
-      renderPlayers();
-      updateSnow();
-      return;
-    }
-    if (message.type === "music") {
-      loadMusic(message);
-      setStatus(`Трек синхронизирован: ${message.name}`);
-      return;
-    }
-    if (message.type === "window") {
-      const player = players.get(message.id);
-      setStatus(`${player?.name || message.name || "Игрок"} ${message.side} окно ${message.open ? "открыл" : "закрыл"}`);
-      return;
-    }
-    if (message.type === "error") setStatus(message.message);
   }
 
-  query("#mpJoin").addEventListener("click", () => {
-    if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
-    players.clear();
-    selfId = "";
-    leaderId = "";
-    renderPlayers();
-    let endpoint;
+  function connect() {
+    let address;
     try {
-      endpoint = new URL(query("#mpEndpoint").value.trim());
-      if (endpoint.protocol !== "ws:" && endpoint.protocol !== "wss:") throw new Error();
+      address = new URL(endpoint.value.trim());
+      if (!["ws:", "wss:"].includes(address.protocol) || address.hash || address.username || address.password) throw new Error();
     } catch {
-      setStatus("Введите адрес WebSocket, например wss://имя-сервиса.onrender.com");
+      setText(status, "Введите адрес WebSocket, например wss://имя-сервиса.onrender.com");
       return;
     }
-    const room = query("#mpRoom").value.trim();
-    if (!/^[A-Z0-9-]{3,16}$/i.test(room)) {
-      setStatus("Код комнаты: 3–16 латинских букв, цифр или дефисов");
+    if (location.protocol === "https:" && address.protocol !== "wss:") {
+      setText(status, "Для страницы по HTTPS укажите адрес wss://");
       return;
     }
-    setStatus("Подключение к серверу…");
-    socket = new WebSocket(endpoint);
-    socket.addEventListener("open", () => send({ type: "join", room, name: query("#mpName").value.trim() || "Driver" }));
+    const code = room.value.trim().toUpperCase(), driverName = name.value.trim() || "Driver";
+    if (!roomPattern.test(code)) {
+      setText(status, "Код комнаты: 3–16 латинских букв, цифр или дефисов");
+      room.focus();
+      return;
+    }
+    if (connection?.endpoint === address.href && connection.room === code && connection.name === driverName && connection.socket.readyState < WebSocket.CLOSING) {
+      if (selfId) setText(status, `Комната ${code}`);
+      return;
+    }
+    let socket;
+    try { socket = new WebSocket(address.href); } catch { setText(status, "Не удалось открыть соединение по этому адресу"); return; }
+    const previous = connection;
+    const active = connection = { socket, endpoint: address.href, room: code, name: driverName, joinRoute: "" };
+    clearTimeout(previous?.timeout);
+    if (previous?.socket.readyState < WebSocket.CLOSING) previous.socket.close(1000);
+    resetRoom();
+    room.value = code;
+    setText(status, "Подключение к серверу… Первый запуск может занять до минуты.");
+    active.timeout = setTimeout(() => finish(active, "Сервер не ответил. Проверьте адрес и попробуйте снова."), 65_000);
+    socket.addEventListener("open", () => {
+      active.joinRoute = route;
+      send({ type: "join", room: code, name: active.name, route }, active);
+    });
     socket.addEventListener("message", (event) => {
-      try { handleMessage(JSON.parse(event.data)); } catch { setStatus("Получено некорректное сообщение от сервера"); }
+      if (connection !== active || typeof event.data !== "string") return;
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      handle(active, message);
     });
-    socket.addEventListener("close", () => {
-      selfId = "";
-      leaderId = "";
-      players.clear();
-      snowPower = 0;
-      snow.classList.remove("on");
-      renderPlayers();
-      setStatus("Отключено от сервера");
+    socket.addEventListener("close", (event) => {
+      const text = event.code === 1001 ? "Сервер отключился. Попробуйте подключиться снова." : "Соединение закрыто";
+      finish(active, text);
     });
-    socket.addEventListener("error", () => setStatus("Сервер недоступен; проверьте адрес и деплой"));
+    socket.addEventListener("error", () => finish(active, "Сервер недоступен: проверьте адрес и состояние сервиса"));
+  }
+
+  join.addEventListener("click", connect);
+  leave.addEventListener("click", () => finish(connection, "Вы вышли из комнаты"));
+  window.addEventListener("pagehide", () => finish(connection, "Не подключено"));
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stopSnow(); });
+
+  window.addEventListener("minus34-route", (event) => {
+    route = normalizeRoute(event.detail);
+    localState = null;
+    localAt = -Infinity;
+    stopSnow();
+    renderPlayers();
+    if (selfId && route) send({ type: "route", route });
   });
 
   window.addEventListener("minus34-state", (event) => {
-    localState = event.detail;
-    updateSnow();
-    if (performance.now() - lastStateSent < 100) return;
-    lastStateSent = performance.now();
-    const state = localState;
-    send({ type: "state", state: {
-      distance: Number(state.distance) || 0,
-      speed: Number(state.speed) || 0,
-      x: Number(state.x) || 0,
-      s: Number(state.s) || 0,
-      spray: Math.max(0, Math.min(1, Math.max(state.sprayL || 0, state.sprayR || 0))),
-      sprayL: Math.max(0, Math.min(1, Number(state.sprayL) || 0)),
-      sprayR: Math.max(0, Math.min(1, Number(state.sprayR) || 0)),
-    } });
+    const state = event.detail;
+    if (!state) return;
+    route = normalizeRoute(state.route) || normalizeRoute(location.hash) || route;
+    const sprayL = clamp(numberOrZero(state.sprayL), 0, 1), sprayR = clamp(numberOrZero(state.sprayR), 0, 1);
+    localState = { distance: numberOrZero(state.distance), speed: numberOrZero(state.speed), x: numberOrZero(state.x), s: numberOrZero(state.s), spray: Math.max(sprayL, sprayR), sprayL, sprayR, route };
+    localAt = performance.now();
+    if (!selfId) return;
+    send({ type: "state", state: localState });
+    renderPlayers(localAt);
+    wakeSnow(localAt);
   });
 
-  const initialEndpoint = new URLSearchParams(window.location.search).get("mp");
-  if (initialEndpoint) query("#mpEndpoint").value = initialEndpoint;
-  else if (window.location.protocol === "http:" && ["localhost", "127.0.0.1"].includes(window.location.hostname)) query("#mpEndpoint").value = "ws://localhost:3000";
-  renderPlayers();
+  const params = new URLSearchParams(location.search);
+  const invitedRoom = (params.get("room") || "").toUpperCase();
+  const localHost = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  endpoint.value = params.get("mp") || (localHost || location.protocol === "file:" ? "ws://localhost:3000" : "wss://minus34-multiplayer.onrender.com");
+  if (roomPattern.test(invitedRoom)) room.value = invitedRoom;
+  renderControls();
 })();
